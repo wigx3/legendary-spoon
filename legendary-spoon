@@ -606,13 +606,10 @@ local esp = {
 }
 
 local objs = {}
-local skelCache = {}
-local rootCache = {}
-local skelUsed = {}
+local espConns = {} 
 local lastUpdate = 0
 local frame = 0
-local RATE = 1 / 60
-
+local RATE = 1 / 75
 local SKEL_RANGE = 600
 
 local validParts = {
@@ -626,29 +623,10 @@ local validParts = {
 	LeftArm = true, RightArm = true, LeftLeg = true, RightLeg = true
 }
 
-local titanNames = {
-	FemaleTitan = true, AttackTitan = true, BeastTitan = true,
-	JawTitan = true, ColossalTitan = true, ArmoredTitan = true, CartTitan = true
-}
-
-local function titanName(n)
-	for k in pairs(titanNames) do
-		if n:find(k) then return true end
-	end
-	return false
-end
-
-local function isTitanModel(m)
-	local p = m.Parent
-	if p and p.Name == "Titans" then return true end
-	return titanName(m.Name)
-end
-
-local function isTeammate(m)
-	local owner = ownerOf(m)
-	if owner and marked[owner] then return true end
-	if owner and LocalPlayer.Team and owner.Team then
-		return owner.Team == LocalPlayer.Team and owner.Team.Name ~= "Rogue"
+local function isTeammate(plr)
+	if marked[plr] then return true end
+	if LocalPlayer.Team and plr.Team then
+		return plr.Team == LocalPlayer.Team and plr.Team.Name ~= "Rogue"
 	end
 	return false
 end
@@ -662,13 +640,6 @@ local function hpColor(frac)
 	return esp.hpBad:Lerp(esp.hpMid, frac / 0.5)
 end
 
-local function colorOf(m, fallback)
-	if esp.teamColor and isTeammate(m) then
-		return esp.teamColorValue
-	end
-	return fallback
-end
-
 local function rootOf(m)
 	return m.PrimaryPart
 		or m:FindFirstChild("HumanoidRootPart")
@@ -677,25 +648,24 @@ local function rootOf(m)
 		or m:FindFirstChild("Head")
 end
 
-local function buildSkel(m)
+local function buildSkel(o)
 	local list = {}
-	for _, o in ipairs(m:GetDescendants()) do
-		if o:IsA("Motor6D") and o.Part0 and o.Part1 then
-			if validParts[o.Part0.Name] and validParts[o.Part1.Name] then
-				list[#list + 1] = { o.Part0, o.Part1 }
+	for _, d in ipairs(o.model:GetDescendants()) do
+		if d:IsA("Motor6D") and d.Part0 and d.Part1 then
+			if validParts[d.Part0.Name] and validParts[d.Part1.Name] then
+				list[#list + 1] = { d.Part0, d.Part1 }
 			end
 		end
 	end
-	skelCache[m] = list
+	o.skel = list
 end
 
--- only real body parts go in the box; oversized / invisible parts (blades, hitboxes) are skipped
-local function collectParts(m, o)
+local function collectParts(o)
 	local strict, loose = {}, {}
-	local root = rootOf(m)
+	local root = rootOf(o.model)
 	local rootSize = root and math.max(root.Size.X, root.Size.Y, root.Size.Z) or 2
 	local cap = rootSize * 4
-	for _, p in ipairs(m:GetDescendants()) do
+	for _, p in ipairs(o.model:GetDescendants()) do
 		if p:IsA("BasePart") and p.Name ~= "HumanoidRootPart" and p.Transparency < 1 then
 			if validParts[p.Name] then
 				strict[#strict + 1] = p
@@ -711,12 +681,11 @@ local function collectParts(m, o)
 	o.partsFrame = frame
 end
 
-local function tightBox(m, o)
-	local list = o.parts
-	if not list or frame - (o.partsFrame or 0) > 300 then
-		collectParts(m, o)
-		list = o.parts
+local function tightBox(o)
+	if not o.parts or frame - (o.partsFrame or 0) > 300 then
+		collectParts(o)
 	end
+	local list = o.parts
 	local minX, minY, minZ = math.huge, math.huge, math.huge
 	local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
 	for i = 1, #list do
@@ -764,9 +733,8 @@ local function hideAll(o)
 	o.shown = false
 	for i = 1, 4 do o.d.box[i].Visible = false end
 	for i = 1, 8 do o.d.corner[i].Visible = false end
-	local used = skelUsed[o] or 0
-	for i = 1, used do o.d.skel[i].Visible = false end
-	skelUsed[o] = 0
+	for i = 1, o.skelUsed do o.d.skel[i].Visible = false end
+	o.skelUsed = 0
 	o.d.hpBar.Visible = false
 	o.d.hpBg.Visible = false
 	o.d.hpOutline.Visible = false
@@ -776,8 +744,12 @@ local function hideAll(o)
 	o.d.loreText.Visible = false
 end
 
-local function newObj(m)
-	local o = { model = m, d = {}, shown = false, lastCalc = -100, lastMeta = -100, lastBox = -100, hp = 0, maxHp = 0 }
+local function newObj(plr)
+	local o = {
+		player = plr, model = nil, d = {}, shown = false,
+		lastCalc = -100, lastMeta = -100, lastBox = -100,
+		hp = 0, maxHp = 0, skelUsed = 0,
+	}
 	o.d.box = {}
 	for i = 1, 4 do
 		local l = Drawing.new("Line")
@@ -802,7 +774,6 @@ local function newObj(m)
 		l.Transparency = 1
 		o.d.skel[i] = l
 	end
-	skelUsed[o] = 0
 	o.d.hpOutline = Drawing.new("Square")
 	o.d.hpOutline.Visible = false
 	o.d.hpOutline.Filled = false
@@ -842,17 +813,11 @@ local function newObj(m)
 	o.d.loreText.Outline = true
 	o.d.loreText.Size = 13
 	o.d.loreText.Font = 1
-	objs[m] = o
-	rootCache[m] = rootOf(m)
-	buildSkel(m)
-	tightBox(m, o)
-	o.lastBox = frame
 	return o
 end
 
-local function killObj(m)
-	local o = objs[m]
-	if not o then return end
+local function freeObj(o)
+	if o.charConn then o.charConn:Disconnect() end
 	for _, l in ipairs(o.d.box) do l:Remove() end
 	for _, l in ipairs(o.d.corner) do l:Remove() end
 	for _, l in ipairs(o.d.skel) do l:Remove() end
@@ -863,10 +828,41 @@ local function killObj(m)
 	o.d.nameText:Remove()
 	o.d.distText:Remove()
 	o.d.loreText:Remove()
-	objs[m] = nil
-	skelCache[m] = nil
-	rootCache[m] = nil
-	skelUsed[o] = nil
+end
+
+local function setCharacter(o, char)
+	hideAll(o)
+	o.model = char
+	o.skel = nil
+	o.root = nil
+	o.parts = nil
+	o.bounds = nil
+	if char then
+		task.defer(function()
+			if o.model ~= char then return end
+			buildSkel(o)
+			o.root = rootOf(char)
+			tightBox(o)
+			o.lastBox = frame
+		end)
+	end
+end
+
+local function attachPlayer(plr)
+	if plr == LocalPlayer or objs[plr] then return end
+	local o = newObj(plr)
+	objs[plr] = o
+	o.charConn = plr.CharacterAdded:Connect(function(char)
+		setCharacter(o, char)
+	end)
+	if plr.Character then setCharacter(o, plr.Character) end
+end
+
+local function detachPlayer(plr)
+	local o = objs[plr]
+	if not o then return end
+	freeObj(o)
+	objs[plr] = nil
 end
 
 local function cornerBox(lines, minX, minY, maxX, maxY, color, thick)
@@ -901,16 +897,17 @@ RunService.Heartbeat:Connect(function()
 	local camLook = Camera.CFrame.LookVector
 	local vp = Camera.ViewportSize
 
-	for m, o in pairs(objs) do
-		if not m.Parent then
-			killObj(m)
+	for plr, o in pairs(objs) do
+		local m = o.model
+		if not m or not m.Parent then
+			hideAll(o)
 			continue
 		end
 
-		local root = rootCache[m]
+		local root = o.root
 		if not root or not root.Parent then
 			root = rootOf(m)
-			rootCache[m] = root
+			o.root = root
 			if not root then
 				hideAll(o)
 				continue
@@ -926,10 +923,10 @@ RunService.Heartbeat:Connect(function()
 
 		if frame - o.lastMeta >= 15 then
 			o.lastMeta = frame
-			o.owner = ownerOf(m)
+			o.owner = plr
 			o.hp, o.maxHp = healthOf(m)
-			o.teammate = esp.team and isTeammate(m)
-			o.lore = loreNameOf(m, o.owner)
+			o.teammate = esp.team and isTeammate(plr)
+			o.lore = loreNameOf(m, plr)
 		end
 
 		if o.maxHp > 0 and o.hp <= 0 then
@@ -949,9 +946,9 @@ RunService.Heartbeat:Connect(function()
 			continue
 		end
 
-		if frame - o.lastBox >= 15 then
+		if frame - o.lastBox >= 75 then
 			o.lastBox = frame
-			tightBox(m, o)
+			tightBox(o)
 		end
 		local cached = o.bounds
 		if not cached then
@@ -1011,37 +1008,34 @@ RunService.Heartbeat:Connect(function()
 		end
 
 		if esp.skel and dist <= SKEL_RANGE then
-			local links = skelCache[m]
+			local links = o.skel
 			if not links then
-				buildSkel(m)
-				links = skelCache[m]
+				buildSkel(o)
+				links = o.skel
 			end
-			local prev = skelUsed[o] or 0
+			local prev = o.skelUsed
 			local used = 0
-			if links then
-				for i, link in ipairs(links) do
-					if i > 30 then break end
-					local p0, p1 = link[1], link[2]
-					if p0 and p0.Parent and p1 and p1.Parent then
-						local a, va = Camera:WorldToViewportPoint(p0.Position)
-						local b, vb = Camera:WorldToViewportPoint(p1.Position)
-						if va and vb and a.Z > 0 then
-							used = used + 1
-							local l = o.d.skel[used]
-							l.From = Vector2.new(a.X, a.Y) l.To = Vector2.new(b.X, b.Y)
-							l.Color = esp.skelColor
-							l.Thickness = skelThick
-							l.Visible = true
-						end
+			for i, link in ipairs(links) do
+				if i > 30 then break end
+				local p0, p1 = link[1], link[2]
+				if p0.Parent and p1.Parent then
+					local a, va = Camera:WorldToViewportPoint(p0.Position)
+					local b, vb = Camera:WorldToViewportPoint(p1.Position)
+					if va and vb and a.Z > 0 then
+						used = used + 1
+						local l = o.d.skel[used]
+						l.From = Vector2.new(a.X, a.Y) l.To = Vector2.new(b.X, b.Y)
+						l.Color = esp.skelColor
+						l.Thickness = skelThick
+						l.Visible = true
 					end
 				end
 			end
 			for i = used + 1, prev do o.d.skel[i].Visible = false end
-			skelUsed[o] = used
+			o.skelUsed = used
 		else
-			local used = skelUsed[o] or 0
-			for i = 1, used do o.d.skel[i].Visible = false end
-			skelUsed[o] = 0
+			for i = 1, o.skelUsed do o.d.skel[i].Visible = false end
+			o.skelUsed = 0
 		end
 
 		if esp.hp then
@@ -1073,7 +1067,7 @@ RunService.Heartbeat:Connect(function()
 		end
 
 		if esp.name then
-			o.d.nameText.Text = o.owner and o.owner.Name or m.Name
+			o.d.nameText.Text = plr.Name
 			o.d.nameText.Size = textSize
 			o.d.nameText.Position = Vector2.new(minX + boxW / 2, minY - textSize + 2)
 			o.d.nameText.Color = nameColor
@@ -1092,7 +1086,7 @@ RunService.Heartbeat:Connect(function()
 			o.d.loreText.Visible = false
 		end
 
-		if esp.dist and dist then
+		if esp.dist then
 			o.d.distText.Text = math.floor(dist) .. " studs"
 			o.d.distText.Size = smallSize
 			o.d.distText.Position = Vector2.new(minX + boxW / 2, maxY + 1)
@@ -1103,49 +1097,9 @@ RunService.Heartbeat:Connect(function()
 		end
 	end
 end)
-
-task.spawn(function()
-	local scanTick = 0
-	while task.wait(0.4) do
-		scanTick = scanTick + 1
-		local folder = getTitansFolder()
-		local seen = {}
-
-		local function want(m)
-			if not m or not m:IsA("Model") or seen[m] then return end
-			seen[m] = true
-			if objs[m] or m == LocalPlayer.Character then return end
-			if ownerOf(m) == LocalPlayer then return end
-			local hum = m:FindFirstChildOfClass("Humanoid")
-			if not hum then return end
-			local hp, maxHp = healthOf(m)
-			if maxHp <= 0 or hp <= 0 then return end
-			if not isTitanModel(m) and not ownerOf(m) then return end
-			if not rootOf(m) then return end
-			newObj(m)
-		end
-
-		for _, plr in ipairs(Players:GetPlayers()) do
-			if plr ~= LocalPlayer then want(plr.Character) end
-		end
-		if folder then
-			for _, m in ipairs(folder:GetChildren()) do want(m) end
-		end
-		if scanTick % 4 == 0 then
-			for _, m in ipairs(Workspace:GetChildren()) do
-				if m:IsA("Model") and (titanName(m.Name) or Players:FindFirstChild(m.Name)) then
-					want(m)
-				end
-			end
-		end
-
-		for m in pairs(objs) do
-			if not seen[m] or not m.Parent then
-				killObj(m)
-			end
-		end
-	end
-end)
+for _, plr in ipairs(Players:GetPlayers()) do attachPlayer(plr) end
+table.insert(espConns, Players.PlayerAdded:Connect(attachPlayer))
+table.insert(espConns, Players.PlayerRemoving:Connect(detachPlayer))
 
 local ESPTab = Tabs.Visuals:AddLeftTabbox()
 local PlayerESP = ESPTab:AddTab("Player ESP")
@@ -1427,5 +1381,6 @@ SaveManager:LoadAutoloadConfig()
 Library:OnUnload(function()
 	fovCircle:Remove()
 	snapLine:Remove()
-	for m in pairs(objs) do killObj(m) end
+	for _, c in ipairs(espConns) do c:Disconnect() end
+	for _, o in pairs(objs) do freeObj(o) end
 end)
